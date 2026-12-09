@@ -37,8 +37,16 @@ under "Fix trials".
   owner's yes from one injected into the assistant's chat.
 - The patch, the build logs and the archives are public here, and they
   stay public.
-- The box puts its settings back when a trial ends without keep. History
-  that the fix records during the trial stays.
+- When a trial ends without keep, the box puts back `config.yaml` and the
+  settings document, and nothing else. Anything else the fix changed
+  stays: history, access grants, tokens, files and drafts. A revert removes
+  nothing a hostile patch planted.
+- The box trusts FTW Cloud for the fix's tag and SHA-256. It trusts anyone
+  who can write releases or tags in this repository, or who holds its
+  Cloud token, to supply the build.
+- The test results, the log tail and the error in the report come from the
+  job that ran the patched code. They can say anything, so a pass proves
+  nothing about safety.
 
 ## The jobs
 
@@ -55,10 +63,14 @@ that runs patched code makes, or vouches for, what the box runs.
 
 No job uses a cache. Actions are pinned to commits.
 
-## What a patch may not change
+## What a patch may change
 
-[`scripts/fix-candidate.py`](scripts/fix-candidate.py) refuses a patch that
-touches:
+[`scripts/fix-candidate.py`](scripts/fix-candidate.py) lets a patch touch
+only files ending in `.go`, `.js`, `.mjs`, `.html`, `.css`, `.md`, `.json`,
+`.yaml`, `.yml`, `.txt` or `.svg`. It refuses every other file, such as cgo
+and assembly sources (`.c`, `.h`, `.s`), SWIG files, shell scripts and
+binaries, and a deleted or renamed file counts too. Among the allowed
+files, it refuses a patch that touches:
 
 - workflows, build and install scripts: `.github/`, `scripts/`, any
   `Makefile`, `makefile` or `GNUmakefile`, `install.sh`, `deploy/`;
@@ -102,6 +114,11 @@ In this repository's settings:
 - Use GitHub-hosted runners only. Never add a self-hosted runner: the test
   job runs untrusted code.
 - Turn on release immutability, so a published candidate cannot change.
+- Add a tag ruleset that targets `*-fix.*` and restricts creations, updates
+  and deletions, with only GitHub Actions on the bypass list. Publishing a
+  release creates its tag, so the ruleset covers releases too. Then check
+  it: pushing a `v0.0.0-fix.test` tag from your own account must fail, and
+  the workflow must still publish.
 
 Cloud dispatches with a fine-grained token that has Actions: write on this
 repository only (`FTW_FIX_DISPATCH_TOKEN`). Cloud's `-fix-repo` flag names

@@ -70,6 +70,12 @@ DENIED_FILES = (
     ("LICENSING.md", "license files change only by hand"),
     ("THIRD-PARTY-NOTICES.txt", "license files change only by hand"),
 )
+# The only kinds of file a fix may touch: Go, web code, text and data.
+# Everything else is refused, so cgo and assembly sources, SWIG files,
+# shell scripts and binaries never reach the build.
+ALLOWED_EXTENSIONS = frozenset(("go", "js", "mjs", "html", "css", "md", "json", "yaml", "yml", "txt", "svg"))
+MAX_JSON_BYTES = 1 << 20  # job results and records this helper reads
+
 # File names refused in any directory.
 DENIED_NAMES = {
     "go.mod": "Go modules need human review",
@@ -112,6 +118,10 @@ def check_path(path):
     reason = denied_reason(path)
     if reason:
         raise Refused(f"{path}: {reason}")
+    name = path.rsplit("/", 1)[-1]
+    extension = name.rsplit(".", 1)[-1] if "." in name.lstrip(".") else ""
+    if extension not in ALLOWED_EXTENSIONS:
+        raise Refused(f"{path}: a fix may change only {', '.join('.' + e for e in sorted(ALLOWED_EXTENSIONS))} files")
 
 
 def header_path(line, prefix):
@@ -425,11 +435,17 @@ def report(fix, fetch_error, build, build_result, test, test_result, published, 
 
 
 def read_json(path):
+    """A job's JSON file, or None. The test job ran patched code, so its
+    file may be huge or deeply nested; neither stops the report."""
     if not path:
         return None
     try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
+        with open(path, "rb") as f:
+            data = f.read(MAX_JSON_BYTES + 1)
+        if len(data) > MAX_JSON_BYTES:
+            return None
+        return json.loads(data)
+    except (OSError, ValueError, RecursionError):
         return None
 
 

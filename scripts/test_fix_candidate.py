@@ -58,6 +58,24 @@ class PatchTest(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(fix.Refused):
                 fix.check_patch(change(path).encode())
 
+    def test_allows_only_go_web_text_and_data_files(self):
+        for path in ("go/internal/mpc/plan.go", "web/app.js", "web/settings/tabs/system.test.mjs", "web/index.html",
+                     "web/style.css", "docs/self-update.md", "go/test/fixtures/a.json", "docs/a.yaml", "docs/b.yml",
+                     "go/internal/x/testdata/a.txt", "web/icons/a.svg", "web/.eslintrc.json"):
+            with self.subTest(path=path):
+                fix.check_patch(change(path).encode())
+        for path in ("go/internal/x/a.c", "go/internal/x/a.h", "go/internal/x/a_amd64.s", "go/internal/x/a.swig",
+                     "go/internal/x/a.syso", "go/internal/x/a.cc", "go/internal/x/a.m", "web/a.png", "web/a.wasm",
+                     "web/a.sh", "go/internal/x/Dockerfile", "web/.gitignore", "web/a.sql", "go/x.go.bak", "README"):
+            with self.subTest(path=path), self.assertRaises(fix.Refused):
+                fix.check_patch(change(path).encode())
+        # A rename source or a deletion counts too.
+        rename = ("diff --git a/go/x.c b/go/x.go\nsimilarity index 100%\nrename from go/x.c\nrename to go/x.go\n")
+        deletion = "diff --git a/go/x.s b/go/x.s\ndeleted file mode 100644\n--- a/go/x.s\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"
+        for patch in (rename, deletion):
+            with self.subTest(patch=patch[:30]), self.assertRaises(fix.Refused):
+                fix.check_patch(patch.encode())
+
     def test_refuses_renames_and_copies_into_denied_paths(self):
         for verb in ("rename", "copy"):
             patch = (f"diff --git a/go/x.go b/scripts/x.sh\nsimilarity index 100%\n"
@@ -68,9 +86,9 @@ class PatchTest(unittest.TestCase):
     def test_refuses_links_submodules_binaries_odd_names_and_size(self):
         for patch in (
             "diff --git a/web/a.png b/web/a.png\nGIT binary patch\nliteral 1\n",
-            change("web/link", mode="120000"),
-            change("web/link", index_mode="120000"),
-            change("go/sub", mode="160000"),
+            change("web/link.js", mode="120000"),
+            change("web/link.js", index_mode="120000"),
+            change("go/sub.go", mode="160000"),
             'diff --git "a/web/a b" "b/web/a b"\n',
             change("go/../etc/passwd"),
             change("go/.git/config"),
@@ -93,9 +111,9 @@ class PatchTest(unittest.TestCase):
 
     def test_content_lines_that_look_like_headers_stay_content(self):
         # Removing a "-- comment" line gives "--- comment" inside a hunk.
-        patch = ("diff --git a/web/a.sql b/web/a.sql\n--- a/web/a.sql\n+++ b/web/a.sql\n"
+        patch = ("diff --git a/web/a.txt b/web/a.txt\n--- a/web/a.txt\n+++ b/web/a.txt\n"
                  "@@ -1,2 +1,2 @@\n--- comment\n+++ more\n x\n\\ No newline at end of file\n")
-        self.assertEqual(fix.check_patch(patch.encode())[0], ["web/a.sql"])
+        self.assertEqual(fix.check_patch(patch.encode())[0], ["web/a.txt"])
 
     def test_refuses_a_header_smuggled_past_a_hunk(self):
         # git apply reads a traditional diff after a hunk's counted lines.
@@ -197,6 +215,17 @@ class BuildTest(unittest.TestCase):
         self.assertFalse(result["passed"])
         self.assertIn("stopped after build", result["log_tail"])
         self.assertFalse(fix.bounded_job({**result, "passed": True}, fix.BUILD_STAGES)["passed"])
+
+    def test_a_huge_or_deep_job_file_does_not_stop_the_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            deep, big, good = Path(tmp, "deep.json"), Path(tmp, "big.json"), Path(tmp, "good.json")
+            deep.write_text("[" * 200_000 + "]" * 200_000)
+            big.write_text('{"log_tail": "' + "x" * fix.MAX_JSON_BYTES + '"}')
+            good.write_text('{"passed": true}')
+            self.assertIsNone(fix.read_json(str(deep)))
+            self.assertIsNone(fix.read_json(str(big)))
+            self.assertIsNone(fix.read_json(str(Path(tmp, "missing.json"))))
+            self.assertEqual(fix.read_json(str(good)), {"passed": True})
 
     def test_report_bounds_untrusted_job_output(self):
         meta = {"id": "a1b2c3d4", "tag": self.tag, "base_tag": "v0.182.0", "base_commit": "a" * 40}

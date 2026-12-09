@@ -536,6 +536,8 @@ jobs:
             --build "${t}/fix-build-result/result.json" --build-result "${BUILD_RESULT}" \
             --test "${t}/fix-test-result/result.json" --test-result "${TEST_RESULT}" \
             --published "${t}/published.json" --run-url "${RUN_URL}" > "${t}/report.json"
+          # A retry after a lost answer is safe: Cloud answers 204 to the
+          # same published build again and 409 only to another one.
           curl --fail --silent --show-error --max-time 30 \
             --retry 6 --retry-connrefused --retry-max-time 300 \
             -H "Authorization: Bearer ${CLOUD_TOKEN}" -H "Content-Type: application/json" \
