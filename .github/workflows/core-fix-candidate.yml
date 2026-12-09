@@ -1,0 +1,543 @@
+name: Core fix candidate
+
+# Builds one patch an owner's assistant sent through FTW Cloud, on the exact
+# srcfl/ftw release the owner's box runs, and publishes the result as a
+# prerelease of this repository. The box can then try it for a short window
+# and fall back on its own. See README.md and srcfl/ftw docs/self-update.md.
+#
+# Only FTW Cloud dispatches this, with the fix id. The patch is untrusted.
+#
+#   fetch    trusted   reads the fix from Cloud, checks it, hashes it
+#   build    trusted   applies the patch and runs go build; no tests, no
+#                      cgo, so no patched code runs; hashes what it makes
+#   test     UNTRUSTED runs Core's tests with the patch; its result is
+#                      data, and publish uses nothing it uploads
+#   publish  trusted   checks the build job's hashes and publishes
+#   report   trusted   tells Cloud the outcome
+#
+# No job uses a cache. Only fetch and report see the Cloud token, through
+# the ftw-cloud environment, which only main may use.
+#
+# Setup (settings of this repository):
+#   environment ftw-cloud            deployment branches: main only
+#     variable FTW_FIX_CLOUD_URL     FTW Cloud base URL, https only
+#     secret   FTW_FIX_CLOUD_TOKEN   shared with Cloud's FTW_FIX_CI_TOKEN
+#   Actions: GitHub-hosted runners only. Never add a self-hosted runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fix_id:
+        description: "FTW Cloud fix id"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: core-fix-${{ inputs.fix_id }}
+  cancel-in-progress: false
+
+env:
+  CORE_REPO: srcfl/ftw
+  CANDIDATES_REPO: srcfl/ftw-candidates
+
+jobs:
+  fetch:
+    name: fetch and check the patch
+    if: github.repository == 'srcfl/ftw-candidates' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: ftw-cloud
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      id: ${{ steps.fix.outputs.id }}
+      tag: ${{ steps.fix.outputs.tag }}
+      base_tag: ${{ steps.fix.outputs.base_tag }}
+      base_commit: ${{ steps.fix.outputs.base_commit }}
+      schema: ${{ steps.fix.outputs.schema }}
+      files: ${{ steps.fix.outputs.files }}
+      patch_sha256: ${{ steps.fix.outputs.patch_sha256 }}
+      fix_sha256: ${{ steps.fix.outputs.fix_sha256 }}
+      base_bytes_amd64: ${{ steps.fix.outputs.base_bytes_amd64 }}
+      base_bytes_arm64: ${{ steps.fix.outputs.base_bytes_arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: tools
+      - name: Fetch the fix from FTW Cloud
+        env:
+          FIX_ID: ${{ inputs.fix_id }}
+          CLOUD_URL: ${{ vars.FTW_FIX_CLOUD_URL }}
+          CLOUD_TOKEN: ${{ secrets.FTW_FIX_CLOUD_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "${FIX_ID}" =~ ^[0-9a-z]{6,32}$ ]] || { echo "invalid fix id" >&2; exit 1; }
+          [[ "${CLOUD_URL}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "FTW_FIX_CLOUD_URL is not an https origin" >&2; exit 1; }
+          test -n "${CLOUD_TOKEN}"
+          mkdir -p "${RUNNER_TEMP}/fix"
+          # --retry waits out 429 and honours Retry-After.
+          curl --fail --silent --show-error --max-time 30 --max-filesize 1048576 \
+            --retry 6 --retry-connrefused --retry-max-time 300 \
+            -H "Authorization: Bearer ${CLOUD_TOKEN}" \
+            -o "${RUNNER_TEMP}/fix/cloud.json" \
+            "${CLOUD_URL}/v1/fixes/${FIX_ID}"
+      - name: Check the patch and its base
+        id: fix
+        env:
+          FIX_ID: ${{ inputs.fix_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          refused="${RUNNER_TEMP}/fix/refused.txt"
+          refuse() { echo "$1" | tee -a "${refused}" >&2; exit 1; }
+          out="${RUNNER_TEMP}/fix-input"
+          python3 -I tools/scripts/fix-candidate.py input "${RUNNER_TEMP}/fix/cloud.json" "${out}" --id "${FIX_ID}" \
+            2> "${refused}" > /dev/null || { cat "${refused}" >&2; exit 1; }
+          tag=$(jq -r .tag "${out}/fix.json")
+          base_tag=$(jq -r .base_tag "${out}/fix.json")
+          base_commit=$(jq -r .base_commit "${out}/fix.json")
+          [[ "${base_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || refuse "invalid base tag"
+          [[ "${base_commit}" =~ ^[0-9a-f]{40}$ ]] || refuse "invalid base commit"
+          [ "${tag}" = "${base_tag}-fix.${FIX_ID}" ] || refuse "invalid fix tag"
+          # The base must be a release tag of srcfl/ftw that names exactly
+          # the commit the box runs. Public fetch, no credentials.
+          git init --quiet "${RUNNER_TEMP}/base"
+          cd "${RUNNER_TEMP}/base"
+          git fetch --quiet --no-tags --depth=1 "https://github.com/${CORE_REPO}.git" \
+            "refs/tags/${base_tag}:refs/tags/${base_tag}" || refuse "${base_tag} is not a tag of ${CORE_REPO}"
+          tagged=$(git rev-parse "refs/tags/${base_tag}^{commit}")
+          [ "${tagged}" = "${base_commit}" ] || refuse "${base_tag} is ${tagged}, not ${base_commit}"
+          git -c advice.detachedHead=false checkout --quiet --detach "${base_commit}"
+          schema=$(jq -er '.version' state-schema.json) || refuse "${base_commit} has no state-schema.json"
+          [[ "${schema}" =~ ^[1-9][0-9]{0,5}$ ]] || refuse "invalid state schema at ${base_commit}"
+          git ls-tree -r -z --full-tree HEAD > "${RUNNER_TEMP}/fix/tree"
+          python3 -I "${GITHUB_WORKSPACE}/tools/scripts/fix-candidate.py" check-tree "${RUNNER_TEMP}/fix/tree" "${out}/fix.json" \
+            2>> "${refused}" || refuse "the patch touches a link or submodule"
+          git apply --check --whitespace=nowarn "${out}/fix.patch" 2>> "${refused}" ||
+            refuse "the patch does not apply to ${base_tag}"
+          # The base release's archive sizes bound the fix's, here and on the box.
+          for arch in amd64 arm64; do
+            size=$(gh api "repos/${CORE_REPO}/releases/tags/${base_tag}" \
+              --jq ".assets[] | select(.name == \"ftw-linux-${arch}.tar.gz\") | .size") || size=""
+            [[ "${size}" =~ ^[1-9][0-9]{0,11}$ ]] || refuse "${base_tag} has no ftw-linux-${arch}.tar.gz release asset"
+            printf -v "base_bytes_${arch}" '%s' "${size}"
+          done
+          jq -e '(.files | type == "array" and length > 0 and length <= 200)
+                 and all(.files[]; type == "string" and test("^[A-Za-z0-9._/@+-]{1,200}$"))' \
+            "${out}/fix.json" > /dev/null || refuse "invalid file list"
+          files=$(jq -c .files "${out}/fix.json")
+          patch_sha256=$(sha256sum "${out}/fix.patch" | cut -d ' ' -f 1)
+          fix_sha256=$(sha256sum "${out}/fix.json" | cut -d ' ' -f 1)
+          {
+            echo "id=${FIX_ID}"
+            echo "tag=${tag}"
+            echo "base_tag=${base_tag}"
+            echo "base_commit=${base_commit}"
+            echo "schema=${schema}"
+            echo "files=${files}"
+            echo "patch_sha256=${patch_sha256}"
+            echo "fix_sha256=${fix_sha256}"
+            echo "base_bytes_amd64=${base_bytes_amd64}"
+            echo "base_bytes_arm64=${base_bytes_arm64}"
+          } >> "${GITHUB_OUTPUT}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fix-input
+          path: ${{ runner.temp }}/fix-input
+          retention-days: 7
+      - name: Keep the refusal for the report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fix-refusal
+          path: ${{ runner.temp }}/fix/refused.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Applies the patch and compiles it. go build with cgo off runs no code
+  # from the source; nothing here runs a test or a generator. Packaging uses
+  # the unpatched base's script.
+  build:
+    name: build the patched Core
+    needs: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    outputs:
+      fix_commit: ${{ steps.hash.outputs.fix_commit }}
+      sha256_amd64: ${{ steps.hash.outputs.sha256_amd64 }}
+      sha256_amd64_sum: ${{ steps.hash.outputs.sha256_amd64_sum }}
+      sha256_arm64: ${{ steps.hash.outputs.sha256_arm64 }}
+      sha256_arm64_sum: ${{ steps.hash.outputs.sha256_arm64_sum }}
+    env:
+      BASE_COMMIT: ${{ needs.fetch.outputs.base_commit }}
+      TAG: ${{ needs.fetch.outputs.tag }}
+      PATCH_SHA256: ${{ needs.fetch.outputs.patch_sha256 }}
+      FIX_SHA256: ${{ needs.fetch.outputs.fix_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix-input
+          path: ${{ runner.temp }}/fix-input
+      - name: Check the input and fetch the base without credentials
+        run: |
+          set -euo pipefail
+          in="${RUNNER_TEMP}/fix-input"
+          printf '%s  %s\n%s  %s\n' "${PATCH_SHA256}" "${in}/fix.patch" "${FIX_SHA256}" "${in}/fix.json" | sha256sum -c --quiet -
+          [[ "${BASE_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
+          git init --quiet base
+          git -C base fetch --quiet --depth=1 "https://github.com/${CORE_REPO}.git" "${BASE_COMMIT}"
+          git -C base -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: base/go/go.mod
+          cache: false
+      - name: Apply, build and package
+        run: |
+          set -euo pipefail
+          # Bundled drivers come from the base's pinned snapshot.
+          make -C base drivers
+          cp -a base src
+          stages="${RUNNER_TEMP}/stages"
+          mkdir -p "${stages}" "${RUNNER_TEMP}/fix-build"
+          : > "${stages}/stages.tsv"
+          stage() {
+            local name=$1; shift
+            local start=$SECONDS code=0
+            "$@" > "${stages}/${name}.log" 2>&1 || code=$?
+            printf '%s\t%s\t%s\n' "${name}" "${code}" "$((SECONDS - start))" >> "${stages}/stages.tsv"
+            return "${code}"
+          }
+          apply() {
+            # The copy has new inodes; refresh the index before applying to it.
+            git -C src update-index -q --refresh > /dev/null
+            git -C src apply --index --whitespace=nowarn "${RUNNER_TEMP}/fix-input/fix.patch" &&
+            git -C src -c user.name="FTW fix CI" -c user.email="fix-ci@ftw.energy" \
+              commit --quiet --no-verify -m "Core fix ${TAG}"
+          }
+          # The flags match scripts/build-core.sh in srcfl/ftw.
+          build() {
+            local commit info
+            commit=$(git -C src rev-parse HEAD)
+            for arch in amd64 arm64; do
+              (cd src/go && GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
+                go build -trimpath -tags=netgo,osusergo \
+                  -ldflags "-s -w -X main.Version=${TAG} -X main.CandidateTag=" \
+                  -o "${RUNNER_TEMP}/bin-${arch}/" ./cmd/ftw ./cmd/ftw-backup ./cmd/ftw-cli ./cmd/ftw-launcher) || return 1
+              info=$(go version -m "${RUNNER_TEMP}/bin-${arch}/ftw") || return 1
+              grep -F "vcs.revision=${commit}" <<<"${info}" >/dev/null || { echo "binary is not ${commit}"; return 1; }
+              grep -F 'vcs.modified=false' <<<"${info}" >/dev/null || { echo "tree changed during the build"; return 1; }
+            done
+            echo "${commit}" > "${RUNNER_TEMP}/fix_commit"
+          }
+          package() {
+            for arch in amd64 arm64; do
+              VERSION="${TAG}" python3 -I base/scripts/package-linux.py "${arch}" --root src \
+                --binaries "${RUNNER_TEMP}/bin-${arch}" --output "${RUNNER_TEMP}/fix-build" || return 1
+            done
+          }
+          stage apply apply && stage build build && stage package package
+      - name: Hash the archives
+        id: hash
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/fix-build"
+          fix_commit=$(cat "${RUNNER_TEMP}/fix_commit")
+          [[ "${fix_commit}" =~ ^[0-9a-f]{40}$ ]]
+          {
+            echo "fix_commit=${fix_commit}"
+            for arch in amd64 arm64; do
+              archive=$(sha256sum "${dir}/ftw-linux-${arch}.tar.gz" | cut -d ' ' -f 1)
+              sum=$(sha256sum "${dir}/ftw-linux-${arch}.tar.gz.sha256" | cut -d ' ' -f 1)
+              echo "sha256_${arch}=${archive}"
+              echo "sha256_${arch}_sum=${sum}"
+            done
+          } >> "${GITHUB_OUTPUT}"
+      - name: Summarize
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/fix-build-result"
+          python3 -I tools/scripts/fix-candidate.py summarize --stages build \
+            "${RUNNER_TEMP}/stages" "${RUNNER_TEMP}/fix-build-result/result.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fix-build-result
+          path: ${{ runner.temp }}/fix-build-result
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fix-build
+          path: |
+            ${{ runner.temp }}/fix-build/ftw-linux-amd64.tar.gz
+            ${{ runner.temp }}/fix-build/ftw-linux-amd64.tar.gz.sha256
+            ${{ runner.temp }}/fix-build/ftw-linux-arm64.tar.gz
+            ${{ runner.temp }}/fix-build/ftw-linux-arm64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  # UNTRUSTED: runs the patched code. No secrets, no token rights, no cache.
+  # Publish waits for it to pass but takes nothing from it. A pass shows
+  # quality, not safety: the patched code can fake one.
+  test:
+    name: test the patched Core
+    needs: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions: {}
+    env:
+      BASE_COMMIT: ${{ needs.fetch.outputs.base_commit }}
+      PATCH_SHA256: ${{ needs.fetch.outputs.patch_sha256 }}
+      FIX_SHA256: ${{ needs.fetch.outputs.fix_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix-input
+          path: ${{ runner.temp }}/fix-input
+      - name: Check the input and fetch the base without credentials
+        run: |
+          set -euo pipefail
+          in="${RUNNER_TEMP}/fix-input"
+          printf '%s  %s\n%s  %s\n' "${PATCH_SHA256}" "${in}/fix.patch" "${FIX_SHA256}" "${in}/fix.json" | sha256sum -c --quiet -
+          [[ "${BASE_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
+          git init --quiet base
+          git -C base fetch --quiet --depth=1 "https://github.com/${CORE_REPO}.git" "${BASE_COMMIT}"
+          git -C base -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: base/go/go.mod
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Apply and test
+        run: |
+          set -euo pipefail
+          make -C base drivers
+          cp -a base src
+          stages="${RUNNER_TEMP}/stages"
+          mkdir -p "${stages}"
+          : > "${stages}/stages.tsv"
+          stage() {
+            local name=$1; shift
+            local start=$SECONDS code=0
+            "$@" > "${stages}/${name}.log" 2>&1 || code=$?
+            printf '%s\t%s\t%s\n' "${name}" "${code}" "$((SECONDS - start))" >> "${stages}/stages.tsv"
+            return "${code}"
+          }
+          apply() { git -C src apply --whitespace=nowarn "${RUNNER_TEMP}/fix-input/fix.patch"; }
+          vet() {
+            (cd src/go && go vet -tags=netgo,osusergo ./...) &&
+            (cd src/go/protocol && go vet ./...)
+          }
+          go_test() {
+            (cd src/go && go test -count=1 -timeout 900s -p 4 -tags=netgo,osusergo ./...) &&
+            (cd src/go/protocol && go test -count=1 ./...)
+          }
+          web_test() { (cd src && node --test 'web/**/*.test.mjs'); }
+          stage apply apply && stage vet vet && stage go-test go_test && stage web-test web_test
+      # This job's own code may have changed the helper; the report bounds
+      # what it writes.
+      - name: Summarize
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/fix-test-result"
+          python3 -I tools/scripts/fix-candidate.py summarize --stages test \
+            "${RUNNER_TEMP}/stages" "${RUNNER_TEMP}/fix-test-result/result.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fix-test-result
+          path: ${{ runner.temp }}/fix-test-result
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Checks the archives against the build job's hashes, reads them as data
+  # and publishes them here. It never runs them.
+  publish:
+    name: publish the candidate
+    needs: [fetch, build, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      release_url: ${{ steps.publish.outputs.release_url }}
+    env:
+      ID: ${{ needs.fetch.outputs.id }}
+      TAG: ${{ needs.fetch.outputs.tag }}
+      BASE_TAG: ${{ needs.fetch.outputs.base_tag }}
+      BASE_COMMIT: ${{ needs.fetch.outputs.base_commit }}
+      SCHEMA: ${{ needs.fetch.outputs.schema }}
+      FILES: ${{ needs.fetch.outputs.files }}
+      PATCH_SHA256: ${{ needs.fetch.outputs.patch_sha256 }}
+      FIX_SHA256: ${{ needs.fetch.outputs.fix_sha256 }}
+      BASE_BYTES_AMD64: ${{ needs.fetch.outputs.base_bytes_amd64 }}
+      BASE_BYTES_ARM64: ${{ needs.fetch.outputs.base_bytes_arm64 }}
+      FIX_COMMIT: ${{ needs.build.outputs.fix_commit }}
+      SHA256_AMD64: ${{ needs.build.outputs.sha256_amd64 }}
+      SHA256_AMD64_SUM: ${{ needs.build.outputs.sha256_amd64_sum }}
+      SHA256_ARM64: ${{ needs.build.outputs.sha256_arm64 }}
+      SHA256_ARM64_SUM: ${{ needs.build.outputs.sha256_arm64_sum }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix-input
+          path: ${{ runner.temp }}/fix-input
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix-build
+          path: ${{ runner.temp }}/fix-build
+      - name: Verify the archives
+        run: |
+          set -euo pipefail
+          in="${RUNNER_TEMP}/fix-input"
+          dir="${RUNNER_TEMP}/fix-build"
+          for value in "${SHA256_AMD64}" "${SHA256_AMD64_SUM}" "${SHA256_ARM64}" "${SHA256_ARM64_SUM}" "${PATCH_SHA256}" "${FIX_SHA256}"; do
+            [[ "${value}" =~ ^[0-9a-f]{64}$ ]]
+          done
+          [[ "${FIX_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
+          {
+            printf '%s  %s\n' "${PATCH_SHA256}" "${in}/fix.patch" "${FIX_SHA256}" "${in}/fix.json"
+            printf '%s  %s\n' "${SHA256_AMD64}" "${dir}/ftw-linux-amd64.tar.gz" "${SHA256_AMD64_SUM}" "${dir}/ftw-linux-amd64.tar.gz.sha256"
+            printf '%s  %s\n' "${SHA256_ARM64}" "${dir}/ftw-linux-arm64.tar.gz" "${SHA256_ARM64_SUM}" "${dir}/ftw-linux-arm64.tar.gz.sha256"
+          } | sha256sum -c --quiet -
+          python3 -I tools/scripts/fix-candidate.py verify-build "${dir}" "${TAG}" "${SCHEMA}" \
+            --base-bytes "amd64=${BASE_BYTES_AMD64}" --base-bytes "arm64=${BASE_BYTES_ARM64}" \
+            > "${RUNNER_TEMP}/verified.json"
+      - name: Publish a prerelease
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/fix-build"
+          jq -n --slurpfile verified "${RUNNER_TEMP}/verified.json" --argjson files "${FILES}" \
+                --arg id "${ID}" --arg tag "${TAG}" --arg base_tag "${BASE_TAG}" --arg base_commit "${BASE_COMMIT}" \
+                --arg fix_commit "${FIX_COMMIT}" --arg patch_sha256 "${PATCH_SHA256}" \
+                --arg run_url "${RUN_URL}" --argjson schema "${SCHEMA}" '
+            {schema: 1, tag: $tag, id: $id, base_tag: $base_tag, base_commit: $base_commit,
+             fix_commit: $fix_commit, state_schema: $schema, files: $files, patch_sha256: $patch_sha256,
+             run_url: $run_url, sha256: $verified[0].sha256, bytes: $verified[0].bytes}' \
+            > "${dir}/ftw-fix.json"
+          cp "${RUNNER_TEMP}/fix-input/fix.patch" "${dir}/fix.patch"
+          {
+            echo "Core fix built by CI for a trial on one box. Not a release."
+            echo
+            echo "Source: ${CORE_REPO} ${BASE_TAG} (${BASE_COMMIT}) plus fix.patch."
+            echo "Build: ${RUN_URL}"
+          } > "${RUNNER_TEMP}/notes.md"
+          if gh release view "${TAG}" --repo "${CANDIDATES_REPO}" >/dev/null 2>&1; then
+            echo "${TAG} already exists; candidates are never replaced" >&2
+            exit 1
+          fi
+          gh release create "${TAG}" --repo "${CANDIDATES_REPO}" --target "${GITHUB_SHA}" \
+            --prerelease --latest=false --title "${TAG}" --notes-file "${RUNNER_TEMP}/notes.md" \
+            "${dir}/ftw-linux-amd64.tar.gz" "${dir}/ftw-linux-amd64.tar.gz.sha256" \
+            "${dir}/ftw-linux-arm64.tar.gz" "${dir}/ftw-linux-arm64.tar.gz.sha256" \
+            "${dir}/ftw-fix.json" "${dir}/fix.patch"
+          url=$(gh release view "${TAG}" --repo "${CANDIDATES_REPO}" --json url -q .url)
+          [[ "${url}" =~ ^https://github\.com/srcfl/ftw-candidates/releases/tag/[A-Za-z0-9.-]+$ ]]
+          echo "release_url=${url}" >> "${GITHUB_OUTPUT}"
+
+  report:
+    name: report to FTW Cloud
+    needs: [fetch, build, test, publish]
+    if: always() && github.repository == 'srcfl/ftw-candidates' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: ftw-cloud
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: tools
+      # Job results and outputs say what passed. Artifacts add logs and
+      # test counts, read only as bounded data.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.fetch.result != 'success'
+        continue-on-error: true
+        with:
+          name: fix-refusal
+          path: ${{ runner.temp }}/fix-refusal
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.fetch.result == 'success'
+        continue-on-error: true
+        with:
+          name: fix-build-result
+          path: ${{ runner.temp }}/fix-build-result
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.fetch.result == 'success'
+        continue-on-error: true
+        with:
+          name: fix-test-result
+          path: ${{ runner.temp }}/fix-test-result
+      - name: Post the result
+        env:
+          FIX_ID: ${{ inputs.fix_id }}
+          CLOUD_URL: ${{ vars.FTW_FIX_CLOUD_URL }}
+          CLOUD_TOKEN: ${{ secrets.FTW_FIX_CLOUD_TOKEN }}
+          FETCH_RESULT: ${{ needs.fetch.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          TAG: ${{ needs.fetch.outputs.tag }}
+          BASE_TAG: ${{ needs.fetch.outputs.base_tag }}
+          BASE_COMMIT: ${{ needs.fetch.outputs.base_commit }}
+          SHA256_AMD64: ${{ needs.build.outputs.sha256_amd64 }}
+          SHA256_ARM64: ${{ needs.build.outputs.sha256_arm64 }}
+          FIX_COMMIT: ${{ needs.build.outputs.fix_commit }}
+          RELEASE_URL: ${{ needs.publish.outputs.release_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "${FIX_ID}" =~ ^[0-9a-z]{6,32}$ ]]
+          [[ "${CLOUD_URL}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]
+          t="${RUNNER_TEMP}"
+          fetch_error=""
+          if [ "${FETCH_RESULT}" != success ]; then
+            fetch_error=$(head -c 1000 "${t}/fix-refusal/refused.txt" 2>/dev/null || true)
+            fetch_error=${fetch_error:-"CI could not fetch or check the fix"}
+          else
+            jq -n --arg id "${FIX_ID}" --arg tag "${TAG}" --arg base_tag "${BASE_TAG}" --arg base_commit "${BASE_COMMIT}" \
+              '{id: $id, tag: $tag, base_tag: $base_tag, base_commit: $base_commit}' > "${t}/fix.json"
+          fi
+          if [ "${PUBLISH_RESULT}" = success ]; then
+            jq -n --arg amd64 "${SHA256_AMD64}" --arg arm64 "${SHA256_ARM64}" \
+              --arg url "${RELEASE_URL}" --arg fix_commit "${FIX_COMMIT}" \
+              '{sha256: {amd64: $amd64, arm64: $arm64}, release_url: $url, fix_commit: $fix_commit}' > "${t}/published.json"
+          elif [ "${PUBLISH_RESULT}" = failure ]; then
+            jq -n '{error: "CI could not verify or publish the build"}' > "${t}/published.json"
+          fi
+          python3 -I tools/scripts/fix-candidate.py report \
+            --fix "${t}/fix.json" --fetch-error "${fetch_error}" \
+            --build "${t}/fix-build-result/result.json" --build-result "${BUILD_RESULT}" \
+            --test "${t}/fix-test-result/result.json" --test-result "${TEST_RESULT}" \
+            --published "${t}/published.json" --run-url "${RUN_URL}" > "${t}/report.json"
+          curl --fail --silent --show-error --max-time 30 \
+            --retry 6 --retry-connrefused --retry-max-time 300 \
+            -H "Authorization: Bearer ${CLOUD_TOKEN}" -H "Content-Type: application/json" \
+            --data-binary "@${t}/report.json" \
+            "${CLOUD_URL}/v1/fixes/${FIX_ID}/result"
