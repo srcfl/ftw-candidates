@@ -114,11 +114,14 @@ In this repository's settings:
 - Use GitHub-hosted runners only. Never add a self-hosted runner: the test
   job runs untrusted code.
 - Turn on release immutability, so a published candidate cannot change.
-- Add a tag ruleset that targets `*-fix.*` and restricts creations, updates
-  and deletions, with only GitHub Actions on the bypass list. Publishing a
-  release creates its tag, so the ruleset covers releases too. Then check
-  it: pushing a `v0.0.0-fix.test` tag from your own account must fail, and
-  the workflow must still publish.
+- Add a tag ruleset that targets `*-fix.*` and stops updates, deletions
+  and force pushes, with no bypass. It cannot stop creation as well:
+  GitHub does not accept GitHub Actions as a bypass actor, so a creation
+  rule would also stop the workflow's own release. Creation is limited by
+  who can write here (the organization's admins). With immutable releases,
+  a published candidate and its tag never change, and the box checks every
+  archive against the SHA-256 that FTW Cloud got from the build job, so a
+  release made by hand fails on the box.
 
 Cloud dispatches with a fine-grained token that has Actions: write on this
 repository only (`FTW_FIX_DISPATCH_TOKEN`). Cloud's `-fix-repo` flag names
